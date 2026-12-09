@@ -450,20 +450,34 @@ for c in "${CHIMERA_ROOT:-}" "$root/../chimera" "$HOME/chimera"; do
 		break
 	fi
 done
+# crun <project> <movie or ""> <settings JSON> <seconds> <chimera-run options...>:
+# chimera-run on the disc. It runs a game only in a project (Chimera, 2026-10-26;
+# before, these legs handed it the disc and the movie, and every one of them now
+# stopped at its usage line), so a project is made of the disc, the movie, the
+# settings and the firmware first, and then run. The disc is found in its own
+# folder by name and hash; the firmware is given again, as a project never holds
+# it. The project's own messages go to <project>.make.log.
+crun() {
+	crproj="$1"; crmovie="$2"; crsettings="$3"; crsecs="$4"; shift 4
+	"$crunroot/build/meson-linux/chimera-run" --new-project "$crproj" "$crunroot/build/Cores/xemu.chimeraCore" \
+		"$XBOX_DVD_PATH" ${crmovie:+"$crmovie"} --settings "$crsettings" \
+		--firmware "mcpx=$fw/MCPX Boot ROM/mcpx_1.0.bin" \
+		--firmware "bios=$fw/Flash ROM (BIOS)/Complex_4627v1.03.bin" \
+		--firmware "hdd=$fw/Hard Disk/xbox_hdd.qcow2" > "$crproj.make.log" 2>&1 || return 0
+	timeout "$crsecs" "$crunroot/build/meson-linux/chimera-run" --project "$crproj" \
+		"$crunroot/build/Cores/xemu.chimeraCore" --files "$(dirname "$XBOX_DVD_PATH")" \
+		--firmware "mcpx=$fw/MCPX Boot ROM/mcpx_1.0.bin" \
+		--firmware "bios=$fw/Flash ROM (BIOS)/Complex_4627v1.03.bin" \
+		--firmware "hdd=$fw/Hard Disk/xbox_hdd.qcow2" "$@" || true
+}
 if [ -z "$crunroot" ] || [ -z "${XBOX_DVD_PATH:-}" ]; then
 	echo "SKIP: gl:rebuild-at-zero leg - needs XBOX_DVD_PATH, plus chimera-run and an installed xemu.chimeraCore (set CHIMERA_ROOT). It is the only leg here that goes through the engine, which is what mints a context id and takes a greenzone anchor"
 else
 	gz=$(leg_dir glzero)
-	crunbin="$crunroot/build/meson-linux/chimera-run"
-	cpkg="$crunroot/build/Cores/xemu.chimeraCore"
-	printf '[Input]\nLogKey:#\n' > "$gz/none.txt"
 	glrun() { # <movie> <out> <extra args...>
 		glmovie="$1"; glout="$2"; shift 2
-		CHIMERA_GL_TRACE=1 CHIMERA_GL_STATEAUDIT=1 timeout 900 "$crunbin" "$cpkg" \
-			"$XBOX_DVD_PATH" "$glmovie" --frames 120 --gpu \
-			--firmware "mcpx=$fw/MCPX Boot ROM/mcpx_1.0.bin" \
-			--firmware "bios=$fw/Flash ROM (BIOS)/Complex_4627v1.03.bin" \
-			--firmware "hdd=$fw/Hard Disk/xbox_hdd.qcow2" "$@" > "$glout" 2>&1 || true
+		CHIMERA_GL_TRACE=1 CHIMERA_GL_STATEAUDIT=1 crun "$glout.chimeraProject" "$glmovie" "{}" 900 \
+			--frames 120 --gpu "$@" > "$glout" 2>&1
 	}
 	# the calls on the first traced frame after the restore
 	afterRestore() {
@@ -471,7 +485,7 @@ else
 		     seen && match($0, /\[ce-gl\] frame [0-9]+: [0-9]+ calls/) {
 			s = substr($0, RSTART, RLENGTH); split(s, f, " "); print f[4]; exit }' "$1"
 	}
-	glrun "$gz/none.txt" "$gz/record.log" --record "$gz/movie.txt"
+	glrun "" "$gz/record.log" --record "$gz/movie.txt"
 	if [ ! -s "$gz/movie.txt" ]; then
 		echo "FAIL: gl:rebuild-at-zero leg - could not record a movie to rewind through (see $gz/record.log)"; fail=1
 	else
@@ -526,16 +540,12 @@ if [ -z "$crunroot" ] || [ -z "${XBOX_DVD_PATH:-}" ]; then
 	echo "SKIP: gl:picture-after-load leg - needs XBOX_DVD_PATH, plus chimera-run and an installed xemu.chimeraCore (set CHIMERA_ROOT)"
 else
 	pal=$(leg_dir glafterload)
-	printf '[Input]\nLogKey:#\n' > "$pal/none.txt"
 	palrun() { # <movie> <out> <extra args...>
 		palmovie="$1"; palout="$2"; shift 2
-		CHIMERA_PICTURE_TRACE=1 timeout 900 "$crunroot/build/meson-linux/chimera-run" \
-			"$crunroot/build/Cores/xemu.chimeraCore" "$XBOX_DVD_PATH" "$palmovie" --frames 260 --gpu \
-			--firmware "mcpx=$fw/MCPX Boot ROM/mcpx_1.0.bin" \
-			--firmware "bios=$fw/Flash ROM (BIOS)/Complex_4627v1.03.bin" \
-			--firmware "hdd=$fw/Hard Disk/xbox_hdd.qcow2" "$@" > "$palout" 2>&1 || true
+		CHIMERA_PICTURE_TRACE=1 crun "$palout.chimeraProject" "$palmovie" "{}" 900 \
+			--frames 260 --gpu "$@" > "$palout" 2>&1
 	}
-	palrun "$pal/none.txt" "$pal/record.log" --record "$pal/movie.txt"
+	palrun "" "$pal/record.log" --record "$pal/movie.txt"
 	if [ ! -s "$pal/movie.txt" ]; then
 		echo "FAIL: gl:picture-after-load leg - could not record a movie to go back through (see $pal/record.log)"; fail=1
 	else
@@ -591,18 +601,13 @@ if [ -z "$crunroot" ] || [ -z "${XBOX_DVD_PATH:-}" ]; then
 	done
 else
 	vk=$(leg_dir vulkan)
-	printf '[Input]\nLogKey:#\n' > "$vk/none.txt"
 	vkrun() { # <name> <renderer> <movie> <extra args...>: the log in $vk/<name>.log
 		vkname="$1"; vkrenderer="$2"; vkmovie="$3"; shift 3
-		CHIMERA_PICTURE_TRACE=1 timeout 1800 "$crunroot/build/meson-linux/chimera-run" \
-			"$crunroot/build/Cores/xemu.chimeraCore" "$XBOX_DVD_PATH" "$vkmovie" --gpu \
-			--settings "{\"renderer\":\"$vkrenderer\"}" \
-			--firmware "mcpx=$fw/MCPX Boot ROM/mcpx_1.0.bin" \
-			--firmware "bios=$fw/Flash ROM (BIOS)/Complex_4627v1.03.bin" \
-			--firmware "hdd=$fw/Hard Disk/xbox_hdd.qcow2" "$@" > "$vk/$vkname.log" 2>&1 || true
+		CHIMERA_PICTURE_TRACE=1 crun "$vk/$vkname.chimeraProject" "$vkmovie" "{\"renderer\":\"$vkrenderer\"}" 1800 \
+			--gpu "$@" > "$vk/$vkname.log" 2>&1
 	}
 	same_picture() { python3 "$here/tests/check-same-picture.py" "$1" "$2" 2>&1 | head -1; }
-	vkrun record opengl-hw "$vk/none.txt" --frames 270 --record "$vk/movie.txt"
+	vkrun record opengl-hw "" --frames 270 --record "$vk/movie.txt"
 	vkrun gl opengl-hw "$vk/movie.txt" --frames 270 --screenshot "260=$vk/gl.tga"
 	vkrun straight vulkan-hw "$vk/movie.txt" --frames 270 --screenshot "200=$vk/early.tga" --screenshot "260=$vk/vk.tga"
 	vk_card="$(sed -n 's/^chimera vk: \(.*(Vulkan [^)]*)\).*/\1/p' "$vk/straight.log" | head -1)"
