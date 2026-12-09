@@ -570,6 +570,56 @@ fi
 
 # ---- the Vulkan renderer (chimera issue 248) --------------------------------
 #
+# The gl:state-after-load leg (chimera issue 765): a state taken right after a
+# load, before the machine has drawn anything, is taken, and the machine goes on.
+#
+# It stopped instead: "every thread of the core is waiting, and none can wake
+# the others". The flush before a state (patch 0019) asked the renderer to write
+# its surfaces out and waited for it; but the first thing that reaches the
+# renderer after a load rebuilds it (the context moved), and that rebuild
+# freed the very request it was waiting on. Patch 0022 makes the flush look at
+# the context first and never waits on a request a rebuild threw away. A
+# person meets it as a branch loaded from its state, which TAStudio stores at
+# once, and as a branch saved straight after a load.
+#
+# What it measures, with chimera-run: a state saved and loaded around every
+# frame (--rerecord), and on frame 60 a state kept in a file and loaded back
+# (--state-file-roundtrip 60), so the next state is taken right after a load
+# and before any frame. The run has to reach its last frame, and the renderer
+# has to have been rebuilt along the way, or no load was measured. Its memory at
+# the end has to be the memory of the same run without the round trip.
+#
+# NEGATIVE CONTROL, measured 2026-12-09: with the published package of
+# 2026-11-28 (no patch 0022) the run stops at frame 60 with the deadlock.
+if [ -z "$crunroot" ] || [ -z "${XBOX_DVD_PATH:-}" ]; then
+	echo "SKIP: gl:state-after-load leg - needs XBOX_DVD_PATH, plus chimera-run and an installed xemu.chimeraCore (set CHIMERA_ROOT)"
+else
+	sal=$(leg_dir glstateafterload)
+	crun "$sal/record.chimeraProject" "" "{}" 900 --frames 120 --gpu --record "$sal/movie.txt" > "$sal/record.log" 2>&1
+	if [ ! -s "$sal/movie.txt" ]; then
+		echo "FAIL: gl:state-after-load leg - could not record a movie to run (see $sal/record.log)"; fail=1
+	else
+		crun "$sal/plain.chimeraProject" "$sal/movie.txt" "{}" 900 --frames 120 --gpu --rerecord \
+			--dump "System RAM=$sal/plain.ram" > "$sal/plain.log" 2>&1
+		crun "$sal/trip.chimeraProject" "$sal/movie.txt" "{}" 900 --frames 120 --gpu --rerecord \
+			--state-file-roundtrip 60 --dump "System RAM=$sal/trip.ram" > "$sal/trip.log" 2>&1
+		salbuilt="$(grep -c '; rebuilding' "$sal/trip.log" || true)"
+		if grep -q "^chimera gl: no context" "$sal/trip.log"; then
+			echo "SKIP: gl:state-after-load leg - this machine gives the bridge no GL context"
+		elif grep -q "every thread of the core is waiting" "$sal/trip.log"; then
+			echo "FAIL: gl:state-after-load leg - the state taken right after the load stopped the core: $(grep -m1 -o 'every thread of the core is waiting[^)]*)' "$sal/trip.log")"; fail=1
+		elif [ ! -s "$sal/trip.ram" ] || [ ! -s "$sal/plain.ram" ]; then
+			echo "FAIL: gl:state-after-load leg - a run did not reach its end (see $sal/trip.log and $sal/plain.log)"; fail=1
+		elif [ "$salbuilt" -lt 100 ]; then
+			echo "FAIL: gl:state-after-load leg - the renderer was rebuilt $salbuilt times in 120 frames with a load around every one: the loads were not measured (see $sal/trip.log)"; fail=1
+		elif ! cmp -s "$sal/plain.ram" "$sal/trip.ram"; then
+			echo "FAIL: gl:state-after-load leg - the run with the state taken right after a load ends with other memory than the run without"; fail=1
+		else
+			echo "PASS: gl:state-after-load leg - a state taken right after a load, and 60 frames after it, with the renderer rebuilt $salbuilt times; the memory is the run's without it"
+		fi
+	fi
+fi
+
 # The Renderer setting's "vulkan-hw": xemu's Vulkan renderer, on the Vulkan
 # device Chimera hands the core (patches/0020). This core's own runner has no
 # Vulkan to hand over, so these checks go through chimera-run, like the two

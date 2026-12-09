@@ -1,0 +1,172 @@
+gpu bridge: a state taken right after a load no longer waits for ever
+
+A state taken right after a load, before the machine had drawn anything,
+stopped the core: "every thread of the core is waiting and none can wake the
+others", the GL renderer's "rebuilding" the last line it wrote
+(chimera#765). Measured with chimera-run on llvmpipe, Soulcalibur II: a state
+saved and loaded around every frame, and on frame 60 a state kept in a file
+and loaded back, stops at frame 60; without that round trip all 120 frames
+run.
+
+Before a state is taken, StateSaving's flush (patch 0019) set a request on
+the GL renderer's state and then serviced it inline (patch 0005), waiting on
+that state's event. The service runs process_pending, which is where the
+renderer rebuilds its objects the first time it is reached after a load (the
+context moved, patch 0011). The rebuild frees the renderer's state and makes
+a new one, so the request went with the old one and the event waited for was
+in freed memory. Nothing set it.
+
+The flush now looks at the context first, as the Vulkan renderer's flush
+already does, so the request is made of the new state. The other waits of
+the same shape (a surface the processor reads, the surface scale, shutdown,
+in both renderers) go through pfifo_service_pending_and_wait, which does not
+wait when the service rebuilt a renderer; a counter both rebuilds raise says
+so. That second half was found by reading the code, not by a run that
+reached it. Nothing is lost by not waiting: a surface was written into RAM
+before the state was taken, and the old objects are not the machine's any
+more. The native reference has no GL context (its id is 0) and never
+rebuilds, so it is unchanged.
+
+--- a/hw/xbox/nv2a/pfifo.c
++++ b/hw/xbox/nv2a/pfifo.c
+@@ -155,6 +155,26 @@
+     chimera_glo_rebind(prev);
+ }
+ 
++/* CHIMERA: the same, then the wait for the event the caller's request sets -
++ * unless the service rebuilt the renderer. A renderer rebuilds its objects the
++ * first time it is reached after a load (the GL context or the Vulkan device
++ * moved), and process_pending is one of the places that reach it. The rebuild
++ * frees the renderer's state, and with it the caller's request and the event
++ * the caller was about to wait for: waited for anyway, that event never came,
++ * and every thread of the machine waited for ever (chimera#765). Nothing is
++ * lost by not waiting: what a surface held was written into RAM before the
++ * state was taken (StateSaving), and the old objects are not the machine's. */
++unsigned int pgraph_chimera_rebuilds;
++
++void pfifo_service_pending_and_wait(NV2AState *d, QemuEvent *done)
++{
++    const unsigned int rebuilds = pgraph_chimera_rebuilds;
++    pfifo_service_pending(d);
++    if (pgraph_chimera_rebuilds == rebuilds) {
++        qemu_event_wait(done);
++    }
++}
++
+ void pfifo_drain(NV2AState *d)
+ {
+     if (d->pfifo.in_drain) {
+--- a/hw/xbox/nv2a/pgraph/gl/display.c
++++ b/hw/xbox/nv2a/pgraph/gl/display.c
+@@ -494,6 +494,12 @@
+     if (d == NULL || d->pgraph.gl_renderer_state == NULL) {
+         return;
+     }
++    /* A state taken right after a load, before anything was drawn (a branch's
++     * state loaded, which the engine stores in its history at once): the
++     * rebuild the load owes is done here, before the request is made of the
++     * renderer state it replaces, as the Vulkan renderer's flush does
++     * (chimera#765). */
++    pgraph_gl_check_context(d);
+     pgraph_pre_savevm_trigger(d);
+     pgraph_pre_savevm_wait(d);
+ }
+--- a/hw/xbox/nv2a/pgraph/gl/renderer.c
++++ b/hw/xbox/nv2a/pgraph/gl/renderer.c
+@@ -185,6 +185,7 @@
+          * are the errors of a context that no longer exists; drain them. */
+         while (glGetError() != GL_NO_ERROR) { /* discard */ }
+         pgraph_gl_init(d, &error_abort);
++        pgraph_chimera_rebuilds++;
+         /* nothing in the caches survived, so the next draw re-fetches its
+          * textures, shaders and surfaces from VRAM rather than reaching for a
+          * handle the driver no longer knows */
+@@ -278,8 +279,7 @@
+     PGRAPHState *pg = &d->pgraph;
+     PGRAPHGLState *r = pg->gl_renderer_state;
+ 
+-    pfifo_service_pending(d);
+-    qemu_event_wait(&r->dirty_surfaces_download_complete);
++    pfifo_service_pending_and_wait(d, &r->dirty_surfaces_download_complete);
+ }
+ 
+ static void pgraph_gl_pre_shutdown_trigger(NV2AState *d)
+@@ -296,8 +296,7 @@
+     PGRAPHState *pg = &d->pgraph;
+     PGRAPHGLState *r = pg->gl_renderer_state;
+ 
+-    pfifo_service_pending(d);
+-    qemu_event_wait(&r->shader_cache_writeback_complete);
++    pfifo_service_pending_and_wait(d, &r->shader_cache_writeback_complete);
+ }
+ 
+ static PGRAPHRenderer pgraph_gl_renderer = {
+--- a/hw/xbox/nv2a/pgraph/gl/surface.c
++++ b/hw/xbox/nv2a/pgraph/gl/surface.c
+@@ -50,8 +50,7 @@
+     qemu_mutex_lock(&d->pfifo.lock);
+     pfifo_kick(d);
+     qemu_mutex_unlock(&d->pfifo.lock);
+-    pfifo_service_pending(d);
+-    qemu_event_wait(&r->dirty_surfaces_download_complete);
++    pfifo_service_pending_and_wait(d, &r->dirty_surfaces_download_complete);
+ 
+     qemu_mutex_lock(&d->pgraph.lock);
+     qemu_event_reset(&d->pgraph.flush_complete);
+@@ -464,8 +463,7 @@
+         qatomic_set(&r->downloads_pending, true);
+         pfifo_kick(d);
+         qemu_mutex_unlock(&d->pfifo.lock);
+-        pfifo_service_pending(d);
+-        qemu_event_wait(&r->downloads_complete);
++        pfifo_service_pending_and_wait(d, &r->downloads_complete);
+     }
+ }
+ 
+--- a/hw/xbox/nv2a/pgraph/pgraph.h
++++ b/hw/xbox/nv2a/pgraph/pgraph.h
+@@ -293,6 +293,10 @@
+ void pfifo_kick(NV2AState *d);
+ /* CHIMERA: inline what the pfifo thread would have done - see pfifo.c */
+ void pfifo_service_pending(NV2AState *d);
++/* CHIMERA: how often a renderer has rebuilt its objects for a moved context
++ * (pgraph_gl_check_context, pgraph_vk_check_context) - see pfifo.c */
++extern unsigned int pgraph_chimera_rebuilds;
++void pfifo_service_pending_and_wait(NV2AState *d, QemuEvent *done);
+ #ifdef CONFIG_SDL
+ static inline void pfifo_drain(NV2AState *d) { (void)d; }
+ #else
+--- a/hw/xbox/nv2a/pgraph/vk/chimera.c
++++ b/hw/xbox/nv2a/pgraph/vk/chimera.c
+@@ -134,6 +134,7 @@
+         chimera_vk_forget_mappings();
+         s_quiet = false;
+         pgraph_vk_chimera_init(d);
++        pgraph_chimera_rebuilds++;
+     }
+     s_device = live;
+ }
+--- a/hw/xbox/nv2a/pgraph/vk/surface.c
++++ b/hw/xbox/nv2a/pgraph/vk/surface.c
+@@ -48,8 +48,8 @@
+     qemu_mutex_lock(&d->pfifo.lock);
+     pfifo_kick(d);
+     qemu_mutex_unlock(&d->pfifo.lock);
+-    pfifo_service_pending(d); /* CHIMERA: no pfifo thread - see pfifo.c */
+-    qemu_event_wait(&d->pgraph.vk_renderer_state->dirty_surfaces_download_complete);
++    /* CHIMERA: no pfifo thread - see pfifo.c */
++    pfifo_service_pending_and_wait(d, &d->pgraph.vk_renderer_state->dirty_surfaces_download_complete);
+ 
+     qemu_mutex_lock(&d->pgraph.lock);
+     qemu_event_reset(&d->pgraph.flush_complete);
+@@ -580,8 +580,8 @@
+         qatomic_set(&r->downloads_pending, true);
+         pfifo_kick(d);
+         qemu_mutex_unlock(&d->pfifo.lock);
+-        pfifo_service_pending(d); /* CHIMERA: no pfifo thread - see pfifo.c */
+-        qemu_event_wait(&r->downloads_complete);
++        /* CHIMERA: no pfifo thread - see pfifo.c */
++        pfifo_service_pending_and_wait(d, &r->downloads_complete);
+     }
+ }
+ 

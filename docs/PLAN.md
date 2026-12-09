@@ -848,6 +848,7 @@ gl:rebuild-at-zero since 2026-09-21 and gl:picture-after-load since
 | gpu:internalResolution (2x and 3x are different machines and bigger pictures; nothing under the null renderer) | run-gate.sh | no | + a disc, `XBOX_GPU=1`, 1200 frames |
 | gl:rebuild-at-zero (the frame-0 anchor restores and rebuilds) | run-gate.sh | no | + a disc, chimera-run and an installed package (`CHIMERA_ROOT`) |
 | gl:picture-after-load (the frame drawn right after a load is the picture it was; untold, it is not) | run-gate.sh | no | the same, and a chimera-run with `--settle-probe` |
+| gl:state-after-load (a state taken right after a load is taken, and the machine goes on) | run-gate.sh | no | the same as gl:rebuild-at-zero |
 | boot:frontend | tests/run-frontend.sh | no | mcpx + bios + hdd + a disc |
 | gpu:frontend | tests/run-frontend.sh | no | the same |
 | keybinds | tests/run-frontend.sh | no | the same (the bindings are adopted when the package LOADS, which needs a booted machine) |
@@ -1152,3 +1153,67 @@ it had no case for the opcode.
 
 Gate: 13 passed, 0 failed, 2 skipped, with Prince of Persia: The Sands of
 Time as the disc and the GPU legs on llvmpipe.
+
+## A state taken right after a load waited for ever (chimera#765, 2026-12-09)
+
+Reported on Windows with an RTX 3060 and Soulcalibur II: "Core stopped. Every
+thread of the core is waiting, and none can wake the others", ten times in
+one evening, each time with the GL renderer's "rebuilding" the last line the
+core wrote. After it, loading the project and then a branch stopped the core
+again every time.
+
+**Why.** Before Chimera takes a state it calls StateSaving, and the driver
+asks the GL renderer to write its surfaces into RAM (patch 0019): a request
+set on the renderer's state, served inline (patch 0005), then a wait on that
+state's event. The service runs process_pending, which is also where the
+renderer rebuilds its objects the first time it is reached after a load
+(patch 0011: the context moved). The rebuild frees the renderer's state and
+makes a new one. The request went with the old one, and the event waited for
+was in freed memory: nothing set it, and every thread waited. It needs a
+state taken after a load and before anything drew: Chimera stores a branch's
+state in its history as soon as it is loaded, so loading a branch from its
+state did it every time.
+
+**What was done.** Patch 0022. The flush looks at the context first, as the
+Vulkan renderer's flush already did, so the request is made of the new
+state. The other waits of that shape (a surface the processor reads, the
+surface scale, shutdown, in both renderers) go through
+`pfifo_service_pending_and_wait`, which does not wait when the service
+rebuilt a renderer. That second half was found by reading the code; no run
+here reached it.
+
+**Measured** (chimera-run, llvmpipe, the reporter's project and firmware,
+Soulcalibur II, Chimera 2504693e unless said):
+
+| | published package (245996db) | with patch 0022 |
+|---|---|---|
+| a state kept at frame 4001, loaded from its file with the history on, 300 frames | stops after 3-4 s (also on Chimera eb194dfa) | 300 frames, 45 s |
+| the same, drawing every frame | stops after 3 s | 300 frames, 45 s |
+| a state saved and loaded around each of 120 frames, and on frame 60 one kept in a file and loaded back | stops at frame 60 (also on eb194dfa) | 120 frames, 63 s |
+| the same without the round trip | 120 frames | 120 frames |
+| the reporter's steps without a window: play 300, back to 0, play to 4661, back to 4001, play to 4661 | no stop, 1003 s on eb194dfa, 996 s on 2504693e; the restore the history check looked at was the machine stored there | no stop, 986 s (933 s on eb194dfa) |
+
+So the stop is this core's, and Chimera's fix for issue 759 (2504693e)
+neither causes it nor ends it.
+
+Test: `gl:state-after-load` in `waterbox/run-gate.sh`. With the published
+package it fails ("the state taken right after the load stopped the core");
+with patch 0022 it passes, the renderer rebuilt 121 times and the memory the
+same as the run's without the round trip.
+
+The gate (Chimera 2504693e, Soulcalibur II, `XBOX_GPU=1`, 1200 frames,
+llvmpipe for GL and Vulkan): 12 passed, 3 failed, none skipped. The three
+that failed compare the native reference with itself or with the sandbox
+(native deterministic, native == sandbox, input), under the null renderer,
+which patch 0022 does not reach: the native reference has no context id and
+never rebuilds. The same native binary, run five times, ended on one of two
+machines 3063 bytes apart (three runs on one, two on the other), and the
+sandbox was byte for byte the machine of the three. That was not chased here. The native reference
+was built in chimera-dev with `--disable-werror` and with SDL3 kept from
+meson (that container has libsdl3-dev, which xemu's meson finds even with
+`--disable-sdl`); `setup-native.sh` alone does not build there.
+
+**Not established.** Nothing here ran on Windows or on a real graphics card.
+"Restart the machine and run again from frame 0" not working was not
+reproduced: going back to frame 0 and playing on did not stop on either
+package here.

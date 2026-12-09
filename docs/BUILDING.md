@@ -314,6 +314,12 @@ Legs, all byte for byte:
   core untold (`CHIMERA_NO_STATE_SAVING=1`) the first is not. Needs the same
   as gl:rebuild-at-zero, and a Chimera whose `chimera-run` has
   `--settle-probe` (4c029b1 or later).
+- gl:state-after-load - a state taken right after a load, before anything
+  was drawn, is taken and the machine goes on (Chimera issue 765): 120 frames
+  with a state saved and loaded around every one, and on frame 60 a state
+  kept in a file and loaded back. The run reaches its end, the renderer was
+  rebuilt for the loads, and the memory is the same run's without the round
+  trip. Needs the same as gl:rebuild-at-zero.
 
 - vk:bridge, vk:picture, vk:rerecord, vk:picture-after-load - the Vulkan
   renderer (the Renderer setting's `vulkan-hw`) on the console's boot
