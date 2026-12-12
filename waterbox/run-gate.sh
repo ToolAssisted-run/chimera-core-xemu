@@ -714,4 +714,52 @@ else
 	fi
 fi
 
+# The gl:turbo-states and vk:turbo-states legs: a state is the same whether the
+# frames before it were drawn or not. Chimera's Turbo runs frames without asking
+# for their picture, so anything the core changes in its memory only when the
+# picture is asked for makes a state stored after Turbo differ from one stored
+# after the same frames drawn. In this core that was the display: it was synced
+# (the frame put together from the surfaces, the surfaces stamped as just used)
+# only when the picture was asked for, so about 3.5 MB in about 7,000 places of
+# the console's state differed after 400 frames of Prince of Persia
+# (2026-12-12). The display is now synced on every frame and only the reading
+# of the pixels waits for the picture to be asked for (patch 0023). Three more
+# things in a state came from the host and differed in every run: the host's
+# time between frames (patch 0024), and under Vulkan the memory budget and the
+# gaps in the device properties (patch 0025).
+#
+# chimera-run --check-turbo-states runs the same movie four times - drawn,
+# undrawn (as Turbo), drawn again, and undrawn again - and compares the states
+# at the frames given byte for byte, naming each place that differs.
+#
+# What it does NOT stand in for: two points of one game, through llvmpipe and
+# lavapipe; not a graphics card.
+ts_legs="gl:turbo-states vk:turbo-states"
+if [ -z "$crunroot" ] || [ -z "${XBOX_DVD_PATH:-}" ]; then
+	for leg in $ts_legs; do
+		echo "SKIP: $leg leg - needs XBOX_DVD_PATH, plus chimera-run and an installed xemu.chimeraCore (set CHIMERA_ROOT)"
+	done
+else
+	ts=$(leg_dir turbostates)
+	crun "$ts/record.chimeraProject" "" "{}" 1800 --gpu --frames 400 --record "$ts/movie.txt" > "$ts/record.log" 2>&1
+	for leg in $ts_legs; do
+		case $leg in gl:*) tsr=opengl-hw ;; *) tsr=vulkan-hw ;; esac
+		tslog="$ts/$tsr.log"
+		if [ ! -s "$ts/movie.txt" ]; then
+			echo "FAIL: $leg leg - could not record a movie to run (see $ts/record.log)"; fail=1; continue
+		fi
+		crun "$ts/$tsr.chimeraProject" "$ts/movie.txt" "{\"renderer\":\"$tsr\"}" 3600 \
+			--gpu --check-turbo-states 200,400 > "$tslog" 2>&1
+		if grep -q "^usage: chimera-run" "$tslog"; then
+			echo "SKIP: $leg leg - this chimera-run has no --check-turbo-states (Chimera older than 009340d4)"
+		elif grep -q "^chimera gl: no context\|handed the core no Vulkan device" "$tslog"; then
+			echo "SKIP: $leg leg - this machine gives the bridge no $tsr device"
+		elif [ "$(grep -c '^turbo-states frame [0-9]*: the same' "$tslog")" = 2 ]; then
+			echo "PASS: $leg leg - at frames 200 and 400 the state after Turbo is the state after the same frames drawn"
+		else
+			echo "FAIL: $leg leg - $(grep -m1 '^turbo-states frame [0-9]*: differs' "$tslog" || echo 'the check gave no verdict') (see $tslog)"; fail=1
+		fi
+	done
+fi
+
 exit $fail

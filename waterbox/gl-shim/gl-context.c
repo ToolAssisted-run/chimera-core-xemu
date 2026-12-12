@@ -425,17 +425,23 @@ void glo_readpixels(GLenum gl_format, GLenum gl_type,
     glReadPixels(0, 0, width, height, gl_format, gl_type, data);
 
     if (vflip) {
+        /* the rows turned over in place, a byte at a time, where upstream
+         * takes a row's worth from the heap: the driver's picture read
+         * (nv2a_chimera_read_display_pixels) runs on the frames Chimera shows
+         * alone, and must leave the machine's memory, the heap's own records
+         * included, as it found it (Chimera's turbo states check) */
         GLubyte *b = (GLubyte *)data;
         GLubyte *c = &((GLubyte *)data)[stride * (height - 1)];
-        GLubyte *tmp = (GLubyte *)malloc(width * bytes_per_pixel);
+        const unsigned int row = width * bytes_per_pixel;
         for (unsigned int irow = 0; irow < height / 2; irow++) {
-            memcpy(tmp, b, width * bytes_per_pixel);
-            memcpy(b, c, width * bytes_per_pixel);
-            memcpy(c, tmp, width * bytes_per_pixel);
+            for (unsigned int i = 0; i < row; i++) {
+                const GLubyte t = b[i];
+                b[i] = c[i];
+                c[i] = t;
+            }
             b += stride;
             c -= stride;
         }
-        free(tmp);
     }
 
     glPixelStorei(GL_PACK_ROW_LENGTH, rl);

@@ -1217,3 +1217,83 @@ meson (that container has libsdl3-dev, which xemu's meson finds even with
 "Restart the machine and run again from frame 0" not working was not
 reproduced: going back to frame 0 and playing on did not stop on either
 package here.
+
+## A Turbo seek's states are the states of the same frames shown (Chimera's turbo states check, 2026-12-12)
+
+Chimera's Turbo seek runs frames without asking for their pictures and
+stores states on the way. Each must be the bytes of a state stored after
+the same frames with their pictures, and Chimera's runner checks that
+(`chimera-run --check-turbo-states`: the movie played drawn and undrawn from
+the same loaded state, the states compared byte for byte, each place that
+differs named). On the published package (nightly 2026-12-09, Prince of
+Persia, opengl-hw, llvmpipe) about 3.5 MB in about 7,000 places differed
+at frame 200, and about 8,700 places at frame 400: `g_video` and its size,
+the GL name marks, `s_chimera_gl_context`, the GL shim's contexts,
+`timers_state` and the GL renderer's surfaces in the heap. The console's
+RAM (the System RAM domain) did not differ.
+
+**Why.** The display sync (patch 0009, `nv2a_chimera_read_display`) ran
+only when Chimera asked for the picture. It services the pfifo, uploads
+the scanout surface, stamps it with the frame (`surface->frame_time`,
+which decides when a surface is evicted) and composes it into the display
+buffer: all of it in the machine's memory. So a run that showed its frames
+and one that did not kept different surfaces. Under Vulkan the whole
+readback (a command buffer, a mapped copy) was in the machine's memory too.
+
+**What was done.**
+- Patch 0023 splits the read in two. The sync runs at the end of every
+  frame, shown or not, from the driver's FrameAdvance; GetVideoBgra only
+  reads the pixels, which changes nothing in the machine. The Vulkan
+  readback and the VGA view are done on every frame. This follows the
+  owner's "always draw" (2026-12-11): the work is done on every frame and
+  only the copy out is skipped. `g_video` and its size are in no state.
+- The GL context id (`s_chimera_gl_context`) and the Vulkan renderer's
+  device id (`s_device`) are in no state (ECL_INVISIBLE), as in azahar
+  5504f48 and ppsspp 175dd39. A load still rebuilds the renderer.
+- The native reference (the gate's `run_frames`) runs the same per-frame
+  work after each frame, so it stays comparable with the sandbox: without
+  it the test script's `gpu` test found the two different.
+- `glo_readpixels` turns the rows over in place instead of taking a row
+  from the heap.
+- Patch 0024: the host's time stamp counter reads 0 in the sandbox. The
+  driver stops and starts the machine on every frame, and
+  `cpu_enable_ticks` / `cpu_disable_ticks` kept the host time in between
+  in `timers_state.cpu_ticks_offset`: 5 bytes that differed in every run,
+  under every renderer, the null one included. The guest never reads it
+  (the Xbox's TSC comes from the virtual clock).
+- Patch 0025: under Vulkan, no memory budget (the allocator kept the free
+  memory of the computer) and the gaps in the device properties zeroed
+  (lavapipe fills them from its stack): 3 to 4 bytes in the heap.
+
+Measured after (Prince of Persia, idle, frames 200 and 400, Chimera
+99aae0d5, llvmpipe and lavapipe, not a real card):
+
+- opengl-hw: the same (58,328,208 bytes at frame 200; before, 59,425,928
+  drawn against 58,328,200 undrawn).
+- vulkan-hw: the same (107,689,104 bytes at frame 200).
+- no GPU (the null renderer): the same (33,461,392 bytes).
+- Broken on purpose (the sync back in GetVideoBgra only), opengl-hw, frame
+  200: 44,280 bytes in 3,918 places differ.
+- Before patches 0024 and 0025, with 0023: `timers_state + 0x8` (5 bytes)
+  under every renderer, and 3 to 4 bytes in the heap under vulkan-hw.
+- After a load: the state of frame 200 loaded in a fresh process leaves
+  System RAM at frame 400 as the run that stored it, and draws frame 400 as
+  a straight run does (opengl-hw and vulkan-hw); the renderer was rebuilt.
+  A rewind to frame 350 in the same process (`--greenzone 32768
+  --greenzone-period 300 --rewind-loop 350,1`) leaves System RAM at frame
+  400 as the same run with the same states taken and no rewind (taking a
+  state writes the GPU's surfaces into RAM, patch 0019, so a run that takes
+  none is not the comparison).
+- Time of a Turbo seek, 600 frames played without asking for a picture
+  (`chimera-run --frames 600 --gpu`, start-up included, two runs each),
+  published -> this: opengl-hw 37.9 -> 38.4 s, vulkan-hw 54.6 -> 56.7 s
+  (52.5 and 60.9: the machine was shared, the spread is noise). On a real
+  card it was not measured.
+- Core test script (`waterbox/run-gate.sh 1200`, with the firmware, the
+  disc and `XBOX_GPU=1`): all 17 tests pass, the two new ones included.
+  Frontend test script: 3 passed. Chimera's test-packages: no failures on
+  the published package or this one.
+
+Test: `gl:turbo-states` and `vk:turbo-states` in `waterbox/run-gate.sh`
+(the check at frames 200 and 400). They need the firmware and a disc, so on
+a public runner they SKIP, named in the workflow.

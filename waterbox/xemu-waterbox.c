@@ -58,6 +58,9 @@ const char *chimera_gl_describe(void);
 /* the true presented frame under the GL renderer (pgraph/gl/display.c) */
 int nv2a_chimera_read_display(uint8_t *out, int cap_w, int cap_h,
                               int *out_w, int *out_h);
+/* the same in two halves: the sync, on every frame, and the pixels */
+int nv2a_chimera_sync_display(int cap_w, int cap_h, int *out_w, int *out_h);
+void nv2a_chimera_read_display_pixels(uint8_t *out, int w, int h);
 #ifdef CHIMERA_GUEST
 bool chimera_gl_try_bridge(uint64_t addr);
 /* The Vulkan renderer, on the Vulkan device Chimera hands a core
@@ -521,6 +524,10 @@ static void run_one_frame(void)
 /* how often the GPU's timer alarm fired (hw/xbox/nv2a/ptimer.c, patch 0021) */
 extern uint64_t nv2a_ptimer_firings;
 
+/* the picture's work that changes the machine, at the end of every frame; the
+ * native reference runs it as FrameAdvance does, so the two stay comparable */
+static void chimera_video_frame(void);
+
 static void run_frames(long frames)
 {
     frame_machinery_init();
@@ -559,6 +566,7 @@ static void run_frames(long frames)
         }
         chimera_audio_count = 0;
         run_one_frame();
+        chimera_video_frame();
         if (audio_out) {
             fwrite(chimera_audio_buf, 4, chimera_audio_count, audio_out);
         }
@@ -698,6 +706,12 @@ ECL_EXPORT const char *GetLoadError(void)
  * that is wrong (chimera issue 126; see pgraph/gl/renderer.c). This is set
  * AFTER the load, so the load cannot wipe it. */
 #include "exec/tb-flush.h"
+/* the picture's work that changes the machine, on every frame (video, below).
+ * 1: the OpenGL renderer composed this frame and its pixels are still to be
+ * read (GetVideoBgra); 0: g_video already holds the picture. In no state,
+ * with the picture it describes. */
+ECL_INVISIBLE static int chimera_video_synced = 0;
+static void chimera_video_frame(void);
 /* declared rather than included: hw/xbox/nv2a/pgraph/gl/renderer.h pulls in
  * nv2a_int.h and from there cpu.h, which is not on this file's include path */
 void pgraph_gl_state_loaded(void);
@@ -708,6 +722,9 @@ ECL_EXPORT void StateLoaded(void)
     }
     tb_flush__exclusive_or_serial();
     pgraph_gl_state_loaded();
+    /* the frame the last sync composed is gone with the GL objects: until a
+     * frame has run, GetVideoBgra hands out the picture it has */
+    chimera_video_synced = 0;
 #ifdef CHIMERA_GUEST
     pgraph_vk_state_loaded();
 #endif
@@ -925,6 +942,7 @@ ECL_EXPORT void FrameAdvance(uint64_t packed)
     }
     chimera_audio_count = 0;
     run_one_frame();
+    chimera_video_frame();
 }
 
 ECL_EXPORT int16_t *GetAudio(void)
@@ -945,6 +963,19 @@ ECL_EXPORT int GetAudioSampleCount(void)
  * renderer the GPU never writes VRAM, so 3D stays black; the mechanism and
  * the mode logic are still the real ones, and CPU-drawn pictures appear.
  * pixman converts whatever format the surface took to BGRA.
+ *
+ * WHAT RUNS ON EVERY FRAME, AND WHAT ONLY ON THE FRAMES SHOWN. A Turbo seek
+ * runs frames without asking for their pictures and stores states on the way,
+ * and each must be the bytes of a state stored after the same frames shown
+ * (Chimera's turbo states check). So whatever making the picture changes in
+ * the machine's memory runs at the end of EVERY frame (chimera_video_frame,
+ * from FrameAdvance), following the owner's choice for the cores that draw on
+ * the card (2026-12-11, "always draw"): the OpenGL renderer's display sync,
+ * the whole Vulkan readback (its command buffer and the mapped copy are in
+ * the machine's memory), and the VGA view's pixman image. GetVideoBgra does
+ * the one thing that changes nothing: the OpenGL renderer's pixels, read into
+ * g_video. g_video and its size are in no state (ECL_INVISIBLE): they are
+ * output, and nothing reads them back.
  */
 #include "ui/surface.h"
 
@@ -954,22 +985,23 @@ ECL_EXPORT int GetAudioSampleCount(void)
  * VGA view of RAM below, which is the machine's own-size picture. */
 #define CHIMERA_MAX_W 1920
 #define CHIMERA_MAX_H 1440
-static uint32_t g_video[CHIMERA_MAX_W * CHIMERA_MAX_H];
-static int g_videoWidth = 640, g_videoHeight = 480;
+ECL_INVISIBLE static uint32_t g_video[CHIMERA_MAX_W * CHIMERA_MAX_H];
+ECL_INVISIBLE static int g_videoWidth = 640, g_videoHeight = 480;
 
-ECL_EXPORT uint32_t *GetVideoBgra(void)
+/* At the end of every frame. With a GPU drawing, the machine's presented
+ * frame is the display pipeline's output - the scanout surface composed with
+ * the PVIDEO overlay, exactly what a television saw. Without one (or before
+ * any surface scans out), the VGA view of RAM below is the truth. */
+static void chimera_video_frame(void)
 {
-    /* With a GPU drawing, the machine's presented frame is the display
-     * pipeline's output - the scanout surface composed with the PVIDEO
-     * overlay, exactly what a television saw. Without one (or before any
-     * surface scans out), the VGA view of RAM below is the truth. */
+    chimera_video_synced = 0;
     if (g_config.display.renderer == CONFIG_DISPLAY_RENDERER_OPENGL) {
         int w = 0, h = 0;
-        if (nv2a_chimera_read_display((uint8_t *)g_video, CHIMERA_MAX_W,
-                                      CHIMERA_MAX_H, &w, &h)) {
+        if (nv2a_chimera_sync_display(CHIMERA_MAX_W, CHIMERA_MAX_H, &w, &h)) {
             g_videoWidth = w;
             g_videoHeight = h;
-            return g_video;
+            chimera_video_synced = 1;
+            return;
         }
     }
 #ifdef CHIMERA_GUEST
@@ -979,7 +1011,7 @@ ECL_EXPORT uint32_t *GetVideoBgra(void)
                                          CHIMERA_MAX_H, &w, &h)) {
             g_videoWidth = w;
             g_videoHeight = h;
-            return g_video;
+            return;
         }
     }
 #endif
@@ -987,7 +1019,7 @@ ECL_EXPORT uint32_t *GetVideoBgra(void)
     QemuConsole *con = qemu_console_lookup_by_index(0);
     DisplaySurface *surf = con ? qemu_console_surface(con) : NULL;
     if (surf == NULL || surface_is_placeholder(surf)) {
-        return g_video;
+        return;
     }
     int w = surface_width(surf), h = surface_height(surf);
     w = (w > CHIMERA_MAX_W) ? CHIMERA_MAX_W : w;
@@ -999,6 +1031,15 @@ ECL_EXPORT uint32_t *GetVideoBgra(void)
     pixman_image_unref(dst);
     g_videoWidth = w;
     g_videoHeight = h;
+}
+
+ECL_EXPORT uint32_t *GetVideoBgra(void)
+{
+    if (chimera_video_synced) {
+        nv2a_chimera_read_display_pixels((uint8_t *)g_video, g_videoWidth,
+                                         g_videoHeight);
+        chimera_video_synced = 0;
+    }
     return g_video;
 }
 

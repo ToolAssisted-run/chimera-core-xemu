@@ -1,0 +1,67 @@
+gpu bridge: the Vulkan renderer keeps nothing of the host
+
+Two host values were kept in the machine's memory under the Vulkan renderer,
+each another value in every run of the same frames (Chimera's turbo states
+check, 3 to 4 bytes in the heap):
+- the memory budget: the allocator asks the driver how much memory the
+  computer has free and keeps the answer. The extension is not used; its one
+  reader here, pgraph_vk_check_memory_budget, is compiled out.
+- the gaps between the fields of the device properties, which a driver may
+  fill from its own stack (lavapipe does). They are zeroed. The renderer is
+  made again after every load, so they were read again after every load.
+
+diff --git a/hw/xbox/nv2a/pgraph/vk/instance.c b/hw/xbox/nv2a/pgraph/vk/instance.c
+--- a/hw/xbox/nv2a/pgraph/vk/instance.c
++++ b/hw/xbox/nv2a/pgraph/vk/instance.c
+@@ -350,9 +350,18 @@
+         add_extension_if_available(available_extensions, enabled_extension_names,
+                                    VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
+ 
++#ifdef CHIMERA_GUEST
++    /* CHIMERA: no memory budget. With it the allocator asks the driver, as
++     * frames are submitted, how much memory the computer has free and keeps
++     * the answer in the machine's memory: another value in every run
++     * (Chimera's turbo states check). pgraph_vk_check_memory_budget, the one
++     * reader, is compiled out (#if 0). */
++    r->memory_budget_extension_enabled = false;
++#else
+     r->memory_budget_extension_enabled = add_extension_if_available(
+         available_extensions, enabled_extension_names,
+         VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
++#endif
+ }
+ 
+ static bool check_device_support_required_extensions(VkPhysicalDevice device)
+@@ -444,6 +453,32 @@
+     }
+ 
+     vkGetPhysicalDeviceProperties(r->physical_device, &r->device_props);
++#ifdef CHIMERA_GUEST
++    /* CHIMERA: the gaps between the fields are zeroed. A driver may fill the
++     * structure from one of its own on the stack (lavapipe does), gaps and
++     * all, and the gaps then hold whatever the host's stack held: bytes that
++     * differ from one run of the same frames to the next, and the renderer
++     * is made again after every load (Chimera's turbo states check). */
++    {
++#define CHIMERA_END(T, m) (offsetof(T, m) + sizeof(((T *)0)->m))
++#define CHIMERA_GAP(base, from, to) \
++        do { if ((to) > (from)) memset((char *)(base) + (from), 0, (to) - (from)); } while (0)
++        VkPhysicalDeviceProperties *p = &r->device_props;
++        VkPhysicalDeviceLimits *l = &p->limits;
++        CHIMERA_GAP(p, CHIMERA_END(VkPhysicalDeviceProperties, pipelineCacheUUID),
++                    offsetof(VkPhysicalDeviceProperties, limits));
++        CHIMERA_GAP(l, CHIMERA_END(VkPhysicalDeviceLimits, maxSamplerAllocationCount),
++                    offsetof(VkPhysicalDeviceLimits, bufferImageGranularity));
++        CHIMERA_GAP(l, CHIMERA_END(VkPhysicalDeviceLimits, viewportSubPixelBits),
++                    offsetof(VkPhysicalDeviceLimits, minMemoryMapAlignment));
++        CHIMERA_GAP(l, CHIMERA_END(VkPhysicalDeviceLimits, standardSampleLocations),
++                    offsetof(VkPhysicalDeviceLimits, optimalBufferCopyOffsetAlignment));
++        CHIMERA_GAP(p, CHIMERA_END(VkPhysicalDeviceProperties, sparseProperties),
++                    sizeof(VkPhysicalDeviceProperties));
++#undef CHIMERA_GAP
++#undef CHIMERA_END
++    }
++#endif
+     xemu_settings_set_string(&g_config.display.vulkan.preferred_physical_device,
+                              r->device_props.deviceName);
+     r->vk_api_version = MIN(r->vk_api_version, r->device_props.apiVersion);

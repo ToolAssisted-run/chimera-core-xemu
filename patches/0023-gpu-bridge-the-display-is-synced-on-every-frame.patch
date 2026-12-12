@@ -1,0 +1,154 @@
+gpu bridge: the display is synced on every frame; only the pixels are read on the frames shown
+
+Patch 0009 gave the driver nv2a_chimera_read_display: the display sync
+upstream's window runs (pgraph_gl_get_framebuffer_surface: the pfifo serviced,
+the surface uploaded, stamped with the frame and composed into the display
+buffer), then the pixels read back. The driver called it from GetVideoBgra,
+which Chimera calls only on the frames it shows. A Turbo seek shows none and
+stores states on the way, so its states held other bytes than the states of
+the same frames played shown (about 3.5 MB in 7,000 places on Prince of
+Persia), and Chimera's turbo states check failed.
+
+It is split in two. nv2a_chimera_sync_display is the sync, and the driver
+runs it at the end of every frame, following the owner's choice for the cores
+that draw on the card (2026-12-11, "always draw").
+nv2a_chimera_read_display_pixels reads the pixels, for the frames shown, and
+leaves the machine's memory as it found it: the display context keeps its
+framebuffer bound, as render_display leaves it. nv2a_chimera_read_display
+does both, as before, for the native reference.
+
+The context ids the renderers keep (s_chimera_gl_context, patch 0011, and the
+Vulkan renderer's s_device, patch 0020) are in no state (ECL_INVISIBLE):
+Chimera gives a new id after every load, so two loads of one state stored
+different bytes there.
+
+diff --git a/hw/xbox/nv2a/pgraph/gl/display.c b/hw/xbox/nv2a/pgraph/gl/display.c
+--- a/hw/xbox/nv2a/pgraph/gl/display.c
++++ b/hw/xbox/nv2a/pgraph/gl/display.c
+@@ -451,6 +451,27 @@
+ int nv2a_chimera_read_display(uint8_t *out, int cap_w, int cap_h,
+                               int *out_w, int *out_h)
+ {
++    if (!nv2a_chimera_sync_display(cap_w, cap_h, out_w, out_h)) {
++        return 0;
++    }
++    nv2a_chimera_read_display_pixels(out, *out_w, *out_h);
++    return 1;
++}
++
++/* CHIMERA: the half of the read above that changes the machine, run on EVERY
++ * frame, shown or not (the driver's FrameAdvance). The sync composes the
++ * surface into gl_display_buffer, and on the way it services the pfifo,
++ * uploads the surface, stamps it with the frame (surface->frame_time, which
++ * decides when a surface is evicted) and resizes the display buffer: all of it
++ * in the machine's memory. Run only on the frames Chimera showed, a Turbo
++ * seek, which shows none, left other bytes in a state than the same frames
++ * played shown (about 3.5 MB in 7,000 places on Prince of Persia), and
++ * Chimera's turbo states check failed. Run on every frame, following the
++ * owner's choice for the cores that draw on the card (2026-12-11, "always
++ * draw"): only the pixels are left to the frames shown. 1 and the size when a
++ * surface scans out and fits. */
++int nv2a_chimera_sync_display(int cap_w, int cap_h, int *out_w, int *out_h)
++{
+     NV2AState *d = g_nv2a;
+     if (d == NULL || d->pgraph.gl_renderer_state == NULL) {
+         return 0;
+@@ -463,16 +484,28 @@
+     if (w <= 0 || h <= 0 || w > cap_w || h > cap_h) {
+         return 0;
+     }
++    *out_w = w;
++    *out_h = h;
++    return 1;
++}
++
++/* CHIMERA: the pixels of the frame the sync above composed, BGRA, top row
++ * first; for the frames Chimera shows. It leaves the machine's memory as it
++ * found it: the display context keeps its framebuffer bound and the display
++ * buffer detached, as render_display leaves them (unbinding it here used to
++ * leave the display context's remembered binding at 0 on the frames shown
++ * alone), and the rows are turned over without the heap (gl-context.c). */
++void nv2a_chimera_read_display_pixels(uint8_t *out, int w, int h)
++{
++    PGRAPHGLState *r = g_nv2a->pgraph.gl_renderer_state;
+     glo_set_current(g_nv2a_context_display);
+     glBindFramebuffer(GL_FRAMEBUFFER, r->disp_rndr.fbo);
+     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                            GL_TEXTURE_2D, r->gl_display_buffer, 0);
+     glo_readpixels(GL_BGRA, GL_UNSIGNED_BYTE, 4, w * 4, w, h, true, out);
+-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                           GL_TEXTURE_2D, 0, 0);
+     glo_set_current(g_nv2a_context_render);
+-    *out_w = w;
+-    *out_h = h;
+-    return 1;
+ }
+ 
+ /* CHIMERA: what the GPU drew, into the machine. Under TCG a surface is written
+diff --git a/hw/xbox/nv2a/pgraph/gl/renderer.c b/hw/xbox/nv2a/pgraph/gl/renderer.c
+--- a/hw/xbox/nv2a/pgraph/gl/renderer.c
++++ b/hw/xbox/nv2a/pgraph/gl/renderer.c
+@@ -103,11 +103,21 @@
+     pg->gl_renderer_state = NULL;
+ }
+ 
+-/* Which real GL context the objects below were built in. A chimera savestate
+- * restores the whole guest, this static included, so after a load it holds the
+- * id from the machine that was saved; the live id is this session's. They
+- * differ exactly when the objects' names are gone. (0 = cannot tell.) */
+-static uint64_t s_chimera_gl_context;
++/* Which real GL context the objects below were built in. (0 = cannot tell.)
++ * It is in no savestate (ECL_INVISIBLE; Chimera's owner decided this for every
++ * core that draws on the card, 2026-12-11): Chimera gives the core a new
++ * context, with a new id, after every load, so a state that held the id was
++ * different after each load of the same state, and Chimera's turbo states
++ * check, which compares states stored after two loads, could not pass. After a
++ * load it still holds the id from before the load, which is never the new
++ * one; in a fresh process it holds the id that process started with, or 0
++ * with the load flag below set. The objects are built again either way. */
++#ifdef CHIMERA_GUEST
++#include <emulibc.h> /* ECL_INVISIBLE */
++#else
++#define ECL_INVISIBLE
++#endif
++ECL_INVISIBLE static uint64_t s_chimera_gl_context;
+ 
+ /* ZERO MEANT TWO THINGS, AND ONE OF THEM WAS A LIE (chimera issue 126).
+  *
+diff --git a/hw/xbox/nv2a/pgraph/gl/renderer.h b/hw/xbox/nv2a/pgraph/gl/renderer.h
+--- a/hw/xbox/nv2a/pgraph/gl/renderer.h
++++ b/hw/xbox/nv2a/pgraph/gl/renderer.h
+@@ -40,6 +40,9 @@
+ /* CHIMERA: the presented frame, read back for the driver's video export */
+ int nv2a_chimera_read_display(uint8_t *out, int cap_w, int cap_h,
+                               int *out_w, int *out_h);
++/* CHIMERA: the same in two halves: the sync, every frame, and the pixels */
++int nv2a_chimera_sync_display(int cap_w, int cap_h, int *out_w, int *out_h);
++void nv2a_chimera_read_display_pixels(uint8_t *out, int w, int h);
+ /* CHIMERA: the surfaces the GPU drew, written into RAM before a state is taken */
+ void nv2a_chimera_flush_surfaces(void);
+ #include "constants.h"
+diff --git a/hw/xbox/nv2a/pgraph/vk/chimera.c b/hw/xbox/nv2a/pgraph/vk/chimera.c
+--- a/hw/xbox/nv2a/pgraph/vk/chimera.c
++++ b/hw/xbox/nv2a/pgraph/vk/chimera.c
+@@ -87,7 +87,18 @@
+  * was replaced (StateLoaded): a state taken before the renderer first looked
+  * carries 0 here, which then cannot vouch for what the driver holds - the
+  * same trap as the OpenGL renderer's (gl/renderer.c, chimera issue 126). */
+-static uint64_t s_device;
++/* In no savestate (ECL_INVISIBLE; Chimera's owner, 2026-12-11), for the
++ * reason the OpenGL renderer's id is in none (gl/renderer.c): a new device
++ * after every load gave two loads of one state different bytes here. After a
++ * load it holds the device from before the load; in a fresh process the one
++ * that process started with, or 0 with the load flag set: the renderer is made
++ * again either way. */
++#ifdef CHIMERA_GUEST
++#include <emulibc.h> /* ECL_INVISIBLE */
++#else
++#define ECL_INVISIBLE
++#endif
++ECL_INVISIBLE static uint64_t s_device;
+ static bool s_state_loaded;
+ 
+ void pgraph_vk_state_loaded(void)

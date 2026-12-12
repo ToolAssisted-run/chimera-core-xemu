@@ -1,0 +1,33 @@
+determinism: no host clock in the machine
+
+cpu_get_host_ticks reads the host's time stamp counter. On the Xbox machine
+its only reader is cpu_enable_ticks / cpu_disable_ticks, which add the host
+time between a vm_stop and the next vm_start to timers_state.cpu_ticks_offset,
+and the driver stops and starts the machine on every frame. So every state
+held the host's own time spent between frames: another value in every run,
+and more where the pictures were read (Chimera's turbo states check, 5 bytes
+at timers_state + 0x8). The guest reads nothing of it: the Xbox's TSC comes
+from the virtual clock. In the sandboxed build the counter reads 0.
+
+diff --git a/include/qemu/timer.h b/include/qemu/timer.h
+--- a/include/qemu/timer.h
++++ b/include/qemu/timer.h
+@@ -879,6 +879,18 @@
+ 
+ static inline int64_t cpu_get_host_ticks(void)
+ {
++#if defined(CHIMERA_GUEST)
++    /* CHIMERA: no host clock in the machine. The only reader on the Xbox
++     * machine is the pair cpu_enable_ticks / cpu_disable_ticks, which keep
++     * the host time between a vm_stop and the next vm_start in
++     * timers_state.cpu_ticks_offset - and the driver stops and starts the
++     * machine on every frame. That was the host's own time spent between
++     * frames, in the state: another value in every run, and more in a run
++     * whose pictures were read (5 bytes, Chimera's turbo states check).
++     * Nothing the guest sees reads it: the Xbox's TSC comes from the virtual
++     * clock (cpu_get_tsc, hw/i386/x86-cpu.c). */
++    return 0;
++#endif
+     uint32_t low,high;
+     int64_t val;
+     asm volatile("rdtsc" : "=a" (low), "=d" (high));
