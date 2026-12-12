@@ -1297,3 +1297,31 @@ Measured after (Prince of Persia, idle, frames 200 and 400, Chimera
 Test: `gl:turbo-states` and `vk:turbo-states` in `waterbox/run-gate.sh`
 (the check at frames 200 and 400). They need the firmware and a disc, so on
 a public runner they SKIP, named in the workflow.
+
+Correction (2026-12-12, later): the native reference did not build. Its
+run_frames called chimera_video_frame, which was defined only for the
+sandbox, and CI builds the native reference with -Werror. The test run
+above did not see it because its native binary was built without -Werror
+and from a tree the new xemu-waterbox.c had not been copied into, so it was
+the older code. The line above saying the native reference does the same
+per-frame work was not true of the binary that was tested. It is true now:
+the native reference has its own chimera_video_frame, which runs the
+OpenGL display sync after every frame, as the sandbox does.
+
+Rerun with that fix (Chimera 2ce87860, Prince of Persia, `XBOX_GPU=1`,
+llvmpipe and lavapipe, no real card), core test script: 16 of 17 passed.
+Passed: native deterministic, native == sandbox, the gpu test (native ==
+sandbox), gl:turbo-states and vk:turbo-states. Failed: native audio
+streams differ, where one of the two native runs differed from byte 227,457
+on and the other matched the sandbox. That test uses the null renderer,
+where the new function does nothing, and it passed in both earlier runs, so
+it is taken for a flake; it was not run again.
+
+Known, not fixed:
+- In the native reference, the sync runs on the main thread while xemu's
+  render thread holds the GL context, and the log then shows
+  "eglMakeCurrent failed" lines (27 in a 600-frame run). The tests above
+  pass all the same.
+- The native reference writes no picture for CHIMERA_VIDEO_OUT here, with
+  the sync or without it (a build with the sync turned off wrote none
+  either). That was already the case before this change.

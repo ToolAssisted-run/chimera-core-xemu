@@ -1120,6 +1120,20 @@ ECL_EXPORT uint8_t *GetStateData(void)
 
 #else /* !CHIMERA_GUEST: the native reference binary */
 
+/* The native reference's half of the picture's work at the end of every frame
+ * (the sandbox's is chimera_video_frame in the CHIMERA_GUEST section above).
+ * run_frames calls it after every frame, as FrameAdvance does, so the two
+ * machines stay comparable: the OpenGL renderer's display sync changes the
+ * machine's memory, so it runs on every frame here too. The reference reads no
+ * pixels until CHIMERA_VIDEO_OUT asks for the last frame's. */
+static void chimera_video_frame(void)
+{
+    if (g_config.display.renderer == CONFIG_DISPLAY_RENDERER_OPENGL) {
+        int w = 0, h = 0;
+        nv2a_chimera_sync_display(1920, 1440, &w, &h);
+    }
+}
+
 int main(int argc, char **argv)
 {
     setlocale(LC_NUMERIC, "C");
