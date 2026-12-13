@@ -147,6 +147,48 @@ were in: `xemu-waterbox.c`, `xemu-savedata.c`, `default-eeprom.c`,
 miniBox's copy when a Chimera checkout sits at `../chimera`, and the one in
 `waterbox/gl-shim/` otherwise.
 
+### The GPU bridge's generated files
+
+The OpenGL half of miniBox's GPU bridge is made from glad's declarations by
+miniBox's `source/gl/gen-gl-bridge.py`. This repository keeps what it makes,
+instead of making it during the build:
+
+- `waterbox/generated-gl/` - the guest half the core is built with, for the
+  GL functions this core calls (`waterbox/gl-entry-points.txt`). The build
+  uses `gl-bridge-guest.cpp` and `gl-bridge-ops.h`; `gl-bridge-host.inc` is
+  kept beside them as the generator wrote it.
+- `waterbox/generated-gl-host/` - the host half that the core gate's own
+  runner (`build/run-wbx`, with `waterbox/gl-host.c`) answers the core with,
+  for the first 190 functions of miniBox's list. The gate uses
+  `gl-bridge-host.inc` and `gl-bridge-ops.h`.
+- `waterbox/gl-shim/gl-bridge.h` - a copy of miniBox's
+  `source/gl/gl-bridge.h`, which the generated files need. A build takes
+  miniBox's own when a Chimera checkout sits at `../chimera`, and this copy
+  otherwise, as CI does (see above).
+
+A change to the generator or to `gl-bridge.h` reaches this core only when all
+of them are made again. From the root of this repository:
+
+```sh
+mb=~/chimera/extern/chimera-common-minibox
+gen() { python3 "$mb/source/gl/gen-gl-bridge.py" waterbox/glad/include/glad/gl.h \
+	"$mb/source/gl/gl-entry-points.txt" "$1" --only "$2"; }
+names="$(mktemp)"
+sed -n 's/^#define CHIMERA_GL_OP_\(gl[A-Za-z0-9_]*\) [0-9]*$/\1/p' \
+	waterbox/generated-gl-host/gl-bridge-ops.h > "$names"
+gen waterbox/generated-gl waterbox/gl-entry-points.txt
+gen waterbox/generated-gl-host "$names"
+cp "$mb/source/gl/gl-bridge.h" waterbox/gl-shim/gl-bridge.h
+rm -f "$names"
+```
+
+Read the diff before committing. `gl-bridge-ops.h` records how long
+miniBox's list of GL functions was (`CHIMERA_GL_OP_LIST_LENGTH`). The core
+does not use the bridge of a Chimera whose list is shorter: it says "not
+bridging", and the `opengl-hw` renderer becomes the null one. So a package
+made this way draws on the GPU only in a Chimera built with that miniBox or a
+later one. The gate's runner answers with the same length.
+
 ### The native reference
 
 xemu built headless with the host toolchain. The gate compares the sandboxed

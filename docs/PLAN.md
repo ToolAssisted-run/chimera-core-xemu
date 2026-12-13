@@ -1325,3 +1325,85 @@ Known, not fixed:
 - The native reference writes no picture for CHIMERA_VIDEO_OUT here, with
   the sync or without it (a build with the sync turned off wrote none
   either). That was already the case before this change.
+
+## The GL files made again, with the fence mark (2026-12-13)
+
+Since Chimera 414da0c9 (miniBox 133ea2c6; Chimera's docs/gpu-bridge.md,
+"What the bridge writes into a state is the machine's own"), the GPU bridge
+names an OpenGL fence after a count the guest keeps in its own memory. The
+guest half keeps the highest fence generation it was handed as a 13th name
+mark (`CHIMERA_GL_NAME_SYNC`), and the bridge counts from 0 in a new session
+and from that mark after a load. Before, the count started from a number
+taken from the process, so a core that keeps a fence name in its memory
+stored states that differed between two processes (Ruffle's did). A core
+gets the mark only when its generated GL files are made again, and this core
+keeps them in the repository. (The Vulkan half of the bridge is made during
+the build, from the miniBox it is built with, so it needs nothing here.)
+
+**What changed:**
+
+- `waterbox/generated-gl/` and `waterbox/generated-gl-host/` were made again
+  with miniBox 133ea2c6's `source/gl/gen-gl-bridge.py`, all three files of
+  each, and `waterbox/gl-shim/gl-bridge.h` is miniBox's again. The guest
+  keeps 13 name marks, and its `glFenceSync` raises the fence mark.
+- `gl-bridge-ops.h` now says miniBox's list of GL functions is 1275 long
+  (the guest's said 190, the gate runner's 752). A guest made against a
+  longer list than the Chimera running it does not use the bridge, so this
+  package draws on the GPU only in a Chimera built since 2026-12-08 (the
+  nightlies from 2026-12-09 on); in an older one `opengl-hw` gets the null
+  renderer. That was not tried.
+- The published package kept 10 marks, not 12: CI builds with
+  `gl-shim/gl-bridge.h`, which was older than the header the generated files
+  were made against. The two kinds it lacked are display lists and assembly
+  programs, which xemu does not make, so nothing was lost.
+- The recipe in AGENTS.md made only `gl-bridge-guest.cpp` again, kept the
+  old length in the ops header by hand, and left out the gate's host half
+  and the copy of the header. `docs/BUILDING.md` has the whole recipe now
+  ("The GPU bridge's generated files"), and AGENTS.md points to it.
+- `waterbox/run-gate.sh` builds its runner again when
+  `generated-gl-host/gl-bridge-ops.h` is newer than it, not only
+  `gl-bridge-host.inc`. The length the runner answers with is in the ops
+  header, and this change touches the header and not the `.inc`, so an
+  older runner would have stayed and answered 752.
+
+**Measured** on jaffanator01 in the build container, Chimera 414da0c9,
+llvmpipe from Mesa 25.2.8 (no real card), Prince of Persia: The Sands of
+Time, a 400-frame movie with nothing pressed, `opengl-hw` with `--gpu`. Before
+is the published package (nightly-2026-12-12, e2a61fe), after is this one:
+
+| | before | after |
+|---|---|---|
+| `--check-turbo-states 200,400` | the same at both (58,328,208 and 70,751,376 bytes); 4 runs in 219.2 s | the same at both; 4 runs in 211.4 s |
+| two processes playing the 400 frames, every frame drawn: bytes apart in the states at frames 200 and 400 | 0 and 0 | 0 and 0 |
+| fences the renderer made in 300 frames (`CHIMERA_GL_PROFILE`) | 592 | 592 |
+| the fence mark in those states, both processes | none (10 marks kept) | 392 at frame 200, 792 at frame 400 |
+
+So no fence name differed before. xemu makes its fences in `gl_fence()`
+(`hw/xbox/nv2a/pgraph/gl/display.c`): it waits on each one and deletes it,
+and the name is only ever in a local variable, which no state held: two
+processes count fence generations from different numbers, and their states
+were the same. The files were made again to keep this core in step with
+miniBox; the states now also hold the fence mark, and it is the same in
+both processes. In each check run the renderer was built again after each
+of the three loads, and no log holds a fatal error, an assert or a stopped
+core.
+
+**Tested** on the same machine with this package:
+
+- `waterbox/run-gate.sh 1200` with the firmware, the disc and `XBOX_GPU=1`:
+  17 passed, 0 failed, 0 skipped, in 1,602 s on a loaded machine.
+  `gl:turbo-states` and `vk:turbo-states` are the same at frames 200 and 400
+  (`opengl-hw` 58,328,208 and 70,751,376 bytes, `vulkan-hw` 107,689,104 and
+  123,565,200); in both the renderer was built again after each of the three
+  loads, and their logs hold no fatal error or assert.
+- The native reference, built as CI builds it, with `-Werror`. The build
+  container has an SDL3 of its own, which CI's runner does not, and xemu's
+  configure takes a system SDL3 even with `--disable-sdl`; the SDL user
+  interface it then builds stops on `-Werror` in `stb_image.h`. So the
+  configure was run with a pkg-config path without SDL3, as on CI.
+- `waterbox/tests/run-frontend.sh`: 3 passed. Chimera's `test-packages`:
+  29 passed, 0 failed. `check-wbx.sh`: clean.
+
+**Not proved.** No real graphics card: llvmpipe and lavapipe only. Windows,
+macOS and aarch64 were not built or run. One game. A Chimera older than
+2026-12-08 was not tried with this package.

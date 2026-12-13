@@ -80,13 +80,24 @@ enum {
 };
 
 /* The kinds of GL name, one namespace each, in the host's order. Programs and
- * shaders share one. */
+ * shaders share one. Display lists and assembly programs (glGenProgramsARB,
+ * glGenProgramsNV: one namespace) are the compatibility profile's
+ * (2026-12-08); a guest built before them keeps 10 kinds, and the host reads
+ * only the kinds a guest says it keeps. */
 enum {
 	CHIMERA_GL_NAME_TEXTURE, CHIMERA_GL_NAME_BUFFER, CHIMERA_GL_NAME_FRAMEBUFFER,
 	CHIMERA_GL_NAME_RENDERBUFFER, CHIMERA_GL_NAME_SAMPLER, CHIMERA_GL_NAME_QUERY,
 	CHIMERA_GL_NAME_VERTEX_ARRAY, CHIMERA_GL_NAME_PIPELINE, CHIMERA_GL_NAME_TRANSFORM_FEEDBACK,
 	CHIMERA_GL_NAME_PROGRAM,
-	CHIMERA_GL_NAME_KINDS
+	CHIMERA_GL_NAME_LIST, CHIMERA_GL_NAME_ASM_PROGRAM,
+	CHIMERA_GL_NAME_KINDS,
+	/* Not a kind of name but the highest generation of a fence's name the
+	 * guest was handed (glFenceSync: the host names a fence generation << 32
+	 * | slot + 1). After a load the host gives new fences generations above
+	 * it, so two loads of one state name the fences that follow alike, in any
+	 * process (2026-12-12). A guest built before it keeps 12 marks. */
+	CHIMERA_GL_NAME_SYNC = CHIMERA_GL_NAME_KINDS,
+	CHIMERA_GL_NAME_MARKS_KEPT   /* how many marks a guest built now keeps */
 };
 
 #define CHIMERA_GL_NAME_MARKS_MAGIC 0x4B52414Du /* "MARK" */
