@@ -27,7 +27,7 @@ PIXMAN_SHA=3e0de5ba6e356916946a3d958192f15505dcab85134771bfeab4ce4e29bbd733
 
 fetch() { # fetch <file> <url> <sha256>
 	f="$src/$1"
-	[ -f "$f" ] || curl -sL -o "$f" "$2"
+	[ -f "$f" ] || curl -fsSL --retry 3 --retry-delay 5 -o "$f" "$2"
 	echo "$3  $f" | sha256sum -c - >/dev/null || { echo "SHA256 mismatch: $1" >&2; exit 1; }
 }
 
