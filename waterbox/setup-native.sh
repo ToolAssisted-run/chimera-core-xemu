@@ -16,7 +16,10 @@ src="$root/build/deps-src"
 if ! ls "$ndeps"/lib*/pkgconfig/pixman-1.pc "$ndeps"/lib/*/pkgconfig/pixman-1.pc >/dev/null 2>&1; then
 	mkdir -p "$src"
 	if [ ! -f "$src/pixman-0.46.2.tar.gz" ]; then
-		curl -fsSL --retry 3 --retry-delay 5 -o "$src/pixman-0.46.2.tar.gz" "https://cairographics.org/releases/pixman-0.46.2.tar.gz"
+		if ! curl -fsSL --connect-timeout 20 --retry 2 -o "$src/pixman-0.46.2.tar.gz.part" "https://cairographics.org/releases/pixman-0.46.2.tar.gz"; then
+			curl -fsSL --connect-timeout 20 --retry 3 -o "$src/pixman-0.46.2.tar.gz.part" "https://ftp.osuosl.org/pub/blfs/conglomeration/pixman/pixman-0.46.2.tar.gz"
+		fi
+		mv "$src/pixman-0.46.2.tar.gz.part" "$src/pixman-0.46.2.tar.gz"
 	fi
 	echo "3e0de5ba6e356916946a3d958192f15505dcab85134771bfeab4ce4e29bbd733  $src/pixman-0.46.2.tar.gz" | sha256sum -c - >/dev/null
 	[ -d "$src/pixman-0.46.2" ] || tar -C "$src" -xzf "$src/pixman-0.46.2.tar.gz"

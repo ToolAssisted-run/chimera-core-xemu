@@ -21,19 +21,26 @@ PIXMAN=pixman-0.46.2
 ZLIB_URL="https://github.com/madler/zlib/releases/download/v1.3.1/$ZLIB.tar.gz"
 GLIB_URL="https://download.gnome.org/sources/glib/2.84/$GLIB.tar.xz"
 PIXMAN_URL="https://cairographics.org/releases/$PIXMAN.tar.gz"
+PIXMAN_MIRROR="https://ftp.osuosl.org/pub/blfs/conglomeration/pixman/$PIXMAN.tar.gz"
 ZLIB_SHA=9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
 GLIB_SHA=8a9ea10943c36fc117e253f80c91e477b673525ae45762942858aef57631bb90
 PIXMAN_SHA=3e0de5ba6e356916946a3d958192f15505dcab85134771bfeab4ce4e29bbd733
 
-fetch() { # fetch <file> <url> <sha256>
+fetch() { # fetch <file> <url> <sha256> [mirror]
 	f="$src/$1"
-	[ -f "$f" ] || curl -fsSL --retry 3 --retry-delay 5 -o "$f" "$2"
+	if [ ! -f "$f" ]; then
+		if ! curl -fsSL --connect-timeout 20 --retry 2 -o "$f.part" "$2"; then
+			[ -n "${4:-}" ] || exit 1
+			curl -fsSL --connect-timeout 20 --retry 3 -o "$f.part" "$4"
+		fi
+		mv "$f.part" "$f"
+	fi
 	echo "$3  $f" | sha256sum -c - >/dev/null || { echo "SHA256 mismatch: $1" >&2; exit 1; }
 }
 
 fetch "$ZLIB.tar.gz" "$ZLIB_URL" "$ZLIB_SHA"
 fetch "$GLIB.tar.xz" "$GLIB_URL" "$GLIB_SHA"
-fetch "$PIXMAN.tar.gz" "$PIXMAN_URL" "$PIXMAN_SHA"
+fetch "$PIXMAN.tar.gz" "$PIXMAN_URL" "$PIXMAN_SHA" "$PIXMAN_MIRROR"
 
 # the guest compile flags for the non-meson build (zlib): pull them out of the
 # cross file so there is exactly one place that defines them
