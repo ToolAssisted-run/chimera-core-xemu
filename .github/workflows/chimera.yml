@@ -118,6 +118,7 @@ jobs:
         run: |
           sh waterbox/setup-guest.sh -m "$PWD/chimera-checkout/extern/chimera-common-minibox"
           ninja -C build/qemu-guest qemu-system-i386
+          python3 "$PWD/chimera-checkout/extern/chimera-common-minibox/source/guest/wbx-tp-rewrite.py" build/qemu-guest/qemu-system-i386
 
       - name: Core gate
         run: |
